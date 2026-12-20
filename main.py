@@ -114,7 +114,7 @@ class CodexResetPlugin(Star):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=20),
             headers={
-                "User-Agent": "astrbot_plugin_codex_reset/1.2.1 (+https://github.com/Koishi0425/astrbot_plugin_codex_reset)",
+                "User-Agent": "astrbot_plugin_codex_reset/1.2.2 (+https://github.com/Koishi0425/astrbot_plugin_codex_reset)",
                 "Accept": "application/json",
             },
             trust_env=True,
@@ -347,9 +347,7 @@ class CodexResetPlugin(Star):
                         (
                             self.delivery_cursors,
                             reset_at,
-                            "【Codex 额度重置通知】\n"
-                            + forecast.render(self.tz, "last")
-                            + "\n请在自己的 Codex 中确认额度到账。",
+                            forecast.render_notification(self.tz),
                         )
                     )
                 if watch:
@@ -362,9 +360,7 @@ class CodexResetPlugin(Star):
                             (
                                 self.alert_cursors,
                                 watch_id,
-                                "【Codex 重置预告】\n"
-                                + forecast.render(self.tz, "watch")
-                                + "\n这是重置预告，网站尚未确认重置完成。",
+                                forecast.render_notification(self.tz, watch=alert),
                             )
                         )
                 for receipts, event_id, message in pending:
