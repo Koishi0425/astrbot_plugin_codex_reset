@@ -347,9 +347,7 @@ class CodexResetPlugin(Star):
                         (
                             self.delivery_cursors,
                             reset_at,
-                            "【Codex 额度重置通知】\n"
-                            + forecast.render(self.tz, "last")
-                            + "\n请在自己的 Codex 中确认额度到账。",
+                            forecast.render_notification(self.tz),
                         )
                     )
                 if watch:
@@ -362,9 +360,7 @@ class CodexResetPlugin(Star):
                             (
                                 self.alert_cursors,
                                 watch_id,
-                                "【Codex 重置预告】\n"
-                                + forecast.render(self.tz, "watch")
-                                + "\n这是重置预告，网站尚未确认重置完成。",
+                                forecast.render_notification(self.tz, watch=alert),
                             )
                         )
                 for receipts, event_id, message in pending:

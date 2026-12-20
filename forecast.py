@@ -78,6 +78,33 @@ class Forecast:
         age = (datetime.now(timezone.utc) - self.updated_at).total_seconds()
         return -300 <= age <= 1800 and not self.payload.get("stale", False)
 
+    def watch_deadline(self, alert: dict) -> datetime | None:
+        """Read the same window boundary for expiration, messages and queries.
+
+        Args:
+            alert: The site's latest Watch.
+
+        Returns:
+            The end of the announced window, if available.
+
+        Raises:
+            ValueError: The supplied window or timestamp is malformed.
+        """
+        window = alert.get("window")
+        signal = self.payload.get("official_signal") or {}
+        if not window and (
+            (alert.get("id") and alert["id"] == signal.get("tweet_id"))
+            or (alert.get("source_at") and alert["source_at"] == signal.get("at"))
+            or (alert.get("url") and alert["url"] == signal.get("url"))
+        ):
+            window = signal.get("window")
+        if window is None:
+            return None
+        if not isinstance(window, dict):
+            raise ValueError("Invalid Watch window")
+        deadline = window.get("end_at") or window.get("target_at")
+        return parse_time(deadline) if deadline else None
+
     def active_watch(self) -> tuple[str, dict[str, Any]] | None:
         """Select a live reset promise without treating it as a completed reset.
 
@@ -108,29 +135,80 @@ class Forecast:
                 self.last_reset and source_at <= self.last_reset
             ):
                 return None
-            window = alert.get("window") or {}
-            if not isinstance(window, dict):
-                return None
-            deadline = window.get("end_at") or window.get("target_at")
-            if deadline and parse_time(deadline) <= datetime.now(timezone.utc):
+            deadline = self.watch_deadline(alert)
+            if deadline and deadline <= datetime.now(timezone.utc):
                 return None
         except ValueError:
             return None
         return alert_id, alert
+
+    def render_notification(self, tz: timezone, *, watch: dict | None = None) -> str:
+        """Summarize a pending promise or confirmed public reset for group delivery.
+
+        Args:
+            tz: Fixed display timezone from the plugin configuration.
+            watch: Validated active Watch, omitted for a confirmed reset.
+
+        Returns:
+            A plain-text alert with local timing and links for group chats.
+
+        Raises:
+            ValueError: A reset confirmation has no recorded reset time.
+        """
+        zone = "北京时间" if tz == timezone(timedelta(hours=8)) else tz.tzname(None)
+        if watch is not None:
+            timing = "具体时间待公布"
+            deadline = self.watch_deadline(watch)
+            if deadline:
+                local = deadline.astimezone(tz)
+                # Round up so the displayed deadline never precedes the window end.
+                if local.second or local.microsecond:
+                    local += timedelta(minutes=1)
+                timing = f"预计 {local.month} 月 {local.day} 日 {local:%H:%M} 前完成（{zone}）"
+            lines = [
+                "⏳ Codex 额度重置预告",
+                "",
+                "Tibo 已发推预告新一轮额度重置。",
+                f"🕒 {timing}",
+                f"📊 预告信号评分 {watch['score']:g}%",
+                "",
+                "重置完成后将再次通知。",
+            ]
+            url = watch.get("url")
+            if (
+                isinstance(url, str)
+                and url.startswith(("https://x.com/", "https://twitter.com/"))
+                and not any(char.isspace() for char in url)
+            ):
+                lines.append(f"🔗 原推 {url}")
+        else:
+            if self.last_reset is None:
+                raise ValueError("Missing confirmed reset time")
+            local = self.last_reset.astimezone(tz)
+            lines = [
+                "🎉 Codex 额度已重置！",
+                "",
+                f"🕒 {local.month} 月 {local.day} 日 {local:%H:%M}（{zone}）",
+                "",
+                "本轮全局额度重置已确认，快去看看你的额度吧！",
+                "",
+            ]
+        lines.append("🔗 数据来源 https://codex-reset.com/")
+        return "\n".join(lines)
 
     def render(self, tz: timezone, action: str = "status") -> str:
         """Render source facts and explicitly labeled timing estimates.
 
         Args:
             tz: Display timezone selected in plugin configuration.
-            action: One of status, last, forecast, or watch (notification only).
+            action: One of status, last, or forecast.
 
         Returns:
             A Chinese response including source and calculation time.
         """
         data = self.payload
         lines = ["Codex 公共重置信息"]
-        if action not in {"forecast", "watch"}:
+        if action != "forecast":
             if self.last_reset:
                 local = self.last_reset.astimezone(tz)
                 elapsed = max(
@@ -171,31 +249,30 @@ class Forecast:
                 url = alert.get("url")
                 if isinstance(url, str) and url.startswith("https://"):
                     lines.append(f"推文：{url}")
-                window = alert.get("window") or signal.get("window") or {}
+                target_at = self.watch_deadline(alert)
             else:
                 window = signal.get("window") or signal
-            if action != "watch":
-                probabilities = data["probabilities"]
-                for hours in (24, 48):
-                    value = probabilities.get(f"rounded_{hours}h")
-                    display = f"{value:g}%" if value is not None else "暂无数据"
-                    prefix = "历史模型：" if watch else ""
-                    lines.append(
-                        f"{prefix}网站计算时点起 {hours} 小时内重置概率：{display}"
-                    )
-                confidence = {"low": "低", "medium": "中", "high": "高"}.get(
-                    data.get("confidence"), "未知"
+                target = (
+                    (window.get("target_at") or window.get("end_at"))
+                    if isinstance(window, dict)
+                    else None
                 )
-                lines.append(f"历史模型预测置信度：{confidence}")
-            target = (
-                (window.get("target_at") or window.get("end_at"))
-                if isinstance(window, dict)
-                else None
+                try:
+                    target_at = parse_time(target) if target else None
+                except ValueError:
+                    target_at = None
+            probabilities = data["probabilities"]
+            for hours in (24, 48):
+                value = probabilities.get(f"rounded_{hours}h")
+                display = f"{value:g}%" if value is not None else "暂无数据"
+                prefix = "历史模型：" if watch else ""
+                lines.append(
+                    f"{prefix}网站计算时点起 {hours} 小时内重置概率：{display}"
+                )
+            confidence = {"low": "低", "medium": "中", "high": "高"}.get(
+                data.get("confidence"), "未知"
             )
-            try:
-                target_at = parse_time(target) if target else None
-            except ValueError:
-                target_at = None
+            lines.append(f"历史模型预测置信度：{confidence}")
             if target_at:
                 lines.append(
                     f"公告窗口截止：{target_at.astimezone(tz):%Y-%m-%d %H:%M:%S %Z}"
@@ -205,38 +282,37 @@ class Forecast:
                     lines.append("该窗口已经过去，尚不能据此认定已重置。")
             else:
                 lines.append("下次确切时间：暂无可用的公告时间窗口。")
-            if action != "watch":
-                cadence = data.get("cadence") or {}
-                median = cadence.get("recent_median_days")
-                if (
-                    self.last_reset
-                    and isinstance(median, (int, float))
-                    and not isinstance(median, bool)
-                    and math.isfinite(median)
-                    and 0 < median <= 365
-                ):
-                    estimate = self.last_reset + timedelta(days=median)
-                    lines.append(
-                        f"按近期中位间隔 {median:g} 天推算：{estimate.astimezone(tz):%Y-%m-%d %H:%M %Z}"
-                    )
-                    lines.append("此时间由插件按历史间隔推算，仅作参考。")
-                    if estimate < datetime.now(timezone.utc):
-                        lines.append("历史推算时间已过，不代表即将重置。")
-                peak = data.get("time_window") or {}
-                start, end = peak.get("start_hour"), peak.get("end_hour")
-                if peak.get("timezone") == "UTC" and all(
-                    isinstance(h, int) and not isinstance(h, bool) and 0 <= h <= 23
-                    for h in (start, end)
-                ):
-                    anchor = datetime(2000, 1, 1, tzinfo=timezone.utc)
-                    start_at = (anchor + timedelta(hours=start)).astimezone(tz)
-                    end_at = (
-                        anchor + timedelta(hours=end if end > start else end + 24)
-                    ).astimezone(tz)
-                    across = "次日 " if end_at.date() > start_at.date() else ""
-                    lines.append(
-                        f"历史常见时段：{start_at:%H:%M}–{across}{end_at:%H:%M %Z}"
-                    )
+            cadence = data.get("cadence") or {}
+            median = cadence.get("recent_median_days")
+            if (
+                self.last_reset
+                and isinstance(median, (int, float))
+                and not isinstance(median, bool)
+                and math.isfinite(median)
+                and 0 < median <= 365
+            ):
+                estimate = self.last_reset + timedelta(days=median)
+                lines.append(
+                    f"按近期中位间隔 {median:g} 天推算：{estimate.astimezone(tz):%Y-%m-%d %H:%M %Z}"
+                )
+                lines.append("此时间由插件按历史间隔推算，仅作参考。")
+                if estimate < datetime.now(timezone.utc):
+                    lines.append("历史推算时间已过，不代表即将重置。")
+            peak = data.get("time_window") or {}
+            start, end = peak.get("start_hour"), peak.get("end_hour")
+            if peak.get("timezone") == "UTC" and all(
+                isinstance(h, int) and not isinstance(h, bool) and 0 <= h <= 23
+                for h in (start, end)
+            ):
+                anchor = datetime(2000, 1, 1, tzinfo=timezone.utc)
+                start_at = (anchor + timedelta(hours=start)).astimezone(tz)
+                end_at = (
+                    anchor + timedelta(hours=end if end > start else end + 24)
+                ).astimezone(tz)
+                across = "次日 " if end_at.date() > start_at.date() else ""
+                lines.append(
+                    f"历史常见时段：{start_at:%H:%M}–{across}{end_at:%H:%M %Z}"
+                )
             lines.append(
                 "网站预测与信号评分不保证重置时间；个人额度请以 Codex 中显示为准。"
             )

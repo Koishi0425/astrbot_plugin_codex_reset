@@ -92,9 +92,14 @@ async def test_existing_group_gets_promise_without_new_reset(plugin, payload, sc
     await plugin.notify_groups(forecast)
     plugin.context.send_message.assert_awaited_once()
     message = plugin.context.send_message.await_args.args[1].chain[0].text
-    assert "【Codex 重置预告】" in message
-    assert "尚未确认重置完成" in message
-    assert "历史模型" not in message
+    assert message.startswith("⏳ Codex 额度重置预告\n\nTibo")
+    assert "预计 9 月 23 日 15:00 前完成（北京时间）" in message
+    assert f"预告信号评分 {score}%" in message
+    assert "重置完成后将再次通知" in message
+    assert payload["latest_alert"]["url"] in message
+    assert message.count("https://codex-reset.com/") == 1
+    assert payload["latest_alert"]["summary"] not in message
+    assert "网站更新" not in message
     assert plugin.delivery_cursors == before
     assert plugin.alert_cursors[GROUP] == payload["alert_event_id"]
     saved = plugin.put_kv_data.await_args.args[1]
@@ -155,9 +160,16 @@ async def test_undated_promise_can_notify_without_reset_history(plugin, payload)
     payload["latest_alert"]["window"] = None
     payload["official_signal"] = None
     payload["latest_alert"]["score"] = 83
+    payload["latest_alert"].pop("url")
     plugin.delivery_cursors[GROUP] = None
     await plugin.notify_groups(Forecast.from_payload(payload))
     plugin.context.send_message.assert_awaited_once()
+    message = plugin.context.send_message.await_args.args[1].chain[0].text
+    assert "具体时间待公布" in message
+    assert "预计" not in message
+    assert "原推" not in message
+    assert "预告信号评分 83%" in message
+    assert "https://codex-reset.com/" in message
     assert plugin.delivery_cursors[GROUP] is None
 
 
@@ -193,8 +205,60 @@ async def test_confirmation_after_promise_still_notifies(plugin, payload):
     await plugin.notify_groups(Forecast.from_payload(payload))
     assert plugin.context.send_message.await_count == 2
     text = plugin.context.send_message.await_args.args[1].chain[0].text
-    assert "【Codex 额度重置通知】" in text
+    assert text.startswith("🎉 Codex 额度已重置！")
+    assert "9 月 22 日 14:30（北京时间）" in text
+    assert "全局额度重置已确认" in text
+    assert text.count("https://codex-reset.com/") == 1
+    assert "预告" not in text
+    assert "距今" not in text
     assert plugin.delivery_cursors[GROUP] == "2026-09-22T06:30:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_reset_uses_confirmation_time_in_configured_timezone(plugin, payload):
+    plugin.tz = timezone(timedelta(hours=-7))
+    payload["last_reset_at"] = "2026-09-22T06:56:02Z"
+    payload["latest_alert"] = {
+        "kind": "reset",
+        "state": "confirmed",
+        "source_at": payload["last_reset_at"],
+        "url": "https://x.com/thsottiaux/status/123",
+    }
+    forecast = Forecast.from_payload(payload)
+    await plugin.notify_groups(forecast)
+    message = plugin.context.send_message.await_args.args[1].chain[0].text
+    assert "9 月 21 日 23:56（UTC-07:00）" in message
+    assert "x.com" not in message
+    assert payload["latest_alert"]["url"] in forecast.render(plugin.tz, "last")
+
+
+@pytest.mark.asyncio
+async def test_watch_uses_window_end_and_keeps_full_details_in_query(plugin, payload):
+    payload["latest_alert"]["window"] = {
+        "target_at": "2026-09-22T22:00:00Z",
+        "end_at": "2026-09-23T00:00:00Z",
+    }
+    forecast = Forecast.from_payload(payload)
+    await plugin.notify_groups(forecast)
+    message = plugin.context.send_message.await_args.args[1].chain[0].text
+    assert "预计 9 月 23 日 08:00 前完成" in message
+    details = forecast.render(plugin.tz, "forecast")
+    assert "2026-09-23 08:00:00" in details
+    assert payload["latest_alert"]["summary"] in details
+
+
+@pytest.mark.parametrize("matches", [True, False])
+@pytest.mark.asyncio
+async def test_watch_only_borrows_timing_from_same_post(plugin, payload, matches):
+    payload["latest_alert"]["window"] = None
+    payload["official_signal"]["url"] = (
+        payload["latest_alert"]["url"]
+        if matches
+        else "https://x.com/thsottiaux/status/1"
+    )
+    await plugin.notify_groups(Forecast.from_payload(payload))
+    message = plugin.context.send_message.await_args.args[1].chain[0].text
+    assert ("15:00 前完成" if matches else "具体时间待公布") in message
 
 
 @pytest.mark.asyncio
