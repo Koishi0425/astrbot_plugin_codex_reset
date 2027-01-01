@@ -8,9 +8,11 @@ import aiohttp
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.message_components import Image, Plain
 from astrbot.api.star import Context, Star
 from astrbot.core.platform.message_session import MessageSession
 
+from .card import render_card
 from .forecast import Forecast, parse_time
 
 
@@ -114,7 +116,7 @@ class CodexResetPlugin(Star):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=20),
             headers={
-                "User-Agent": "astrbot_plugin_codex_reset/1.2.2 (+https://github.com/Koishi0425/astrbot_plugin_codex_reset)",
+                "User-Agent": "astrbot_plugin_codex_reset/1.3.0 (+https://github.com/Koishi0425/astrbot_plugin_codex_reset)",
                 "Accept": "application/json",
             },
             trust_env=True,
@@ -123,7 +125,7 @@ class CodexResetPlugin(Star):
             self.task = asyncio.create_task(self.poll(), name="codex-reset-poll")
 
     def is_group_enabled(self, origin: str) -> bool:
-        """Apply the same notification policy in polling, commands, and status.
+        """Apply the same notification policy in polling and subscription commands.
 
         Args:
             origin: Canonical group session, including the adapter instance ID.
@@ -413,7 +415,7 @@ class CodexResetPlugin(Star):
             action: Query or subscription action, in Chinese or English.
 
         Yields:
-            A plain-text command response.
+            A status card with a source link, or a plain-text response.
         """
         action = {
             "状态": "status",
@@ -478,7 +480,7 @@ class CodexResetPlugin(Star):
         if action not in {"status", "last", "forecast"}:
             yield event.plain_result(
                 "Codex 公共重置追踪\n"
-                "/codex 状态 — 上次重置与下次预测\n"
+                "/codex 或 /codex 状态 — 查看重置时间卡片\n"
                 "/codex 上次 — 上次重置时间\n"
                 "/codex 预测 — 当前预告、时间窗口与 24/48 小时概率\n"
                 "/codex 订阅 — 在当前名单模式下启用本群通知（管理员）\n"
@@ -486,32 +488,46 @@ class CodexResetPlugin(Star):
                 "时间默认 UTC+08:00；跟踪公共全局重置。"
             )
             return
+        source = "查看详情 https://codex-reset.com/"
         warning = ""
         try:
             forecast = await self.fetch_forecast()
         except RuntimeError as exc:
             if self.cached is None:
-                yield event.plain_result(str(exc))
+                yield event.plain_result(f"{exc}\n{source}").use_t2i(False)
                 return
             forecast = self.cached
             warning = f"⚠ {exc}\n以下为旧缓存，预测可能已失效。\n"
-        reply = warning + forecast.render(self.tz, action)
-        if action == "status" and event.get_group_id():
-            origin = f"{event.get_platform_id()}:GroupMessage:{event.get_group_id()}"
-            allowed = self.is_group_enabled(origin)
-            label = (
-                "白名单"
-                if self.config.get("group_mode", "whitelist") == "whitelist"
-                else "黑名单"
+        if action != "status":
+            yield event.plain_result(warning + forecast.render(self.tz, action))
+            return
+
+        zone = (
+            "北京时间"
+            if self.tz == timezone(timedelta(hours=8))
+            else self.tz.tzname(None)
+        )
+        if warning:
+            updated = forecast.updated_at.astimezone(self.tz)
+            last = forecast.last_reset
+            recorded = (
+                f"{last.astimezone(self.tz):%Y-%m-%d %H:%M}" if last else "暂无记录"
             )
-            reply += (
-                "\n本群通知："
-                + ("已启用" if allowed else "已关闭")
-                + f"（{label}模式）"
-            )
-            if not self.config.get("enabled", True):
-                reply += "\n自动通知总开关已关闭。"
-        yield event.plain_result(reply)
+            yield event.plain_result(
+                f"⚠ 更新失败，以下为 {updated:%m-%d %H:%M} 的缓存（{zone}）\n"
+                f"上次重置  {recorded}\n{source}"
+            ).use_t2i(False)
+            return
+
+        times = forecast.status_times(self.tz)
+        try:
+            png = await asyncio.to_thread(render_card, *times, zone)
+        except Exception as exc:
+            logger.warning("Could not render Codex reset card: %s", exc)
+            yield event.plain_result(forecast.render(self.tz)).use_t2i(False)
+            return
+        chain = [Image.fromBytes(png), Plain(f"\n{source}")]
+        yield event.chain_result(chain).use_t2i(False)
 
     async def terminate(self):
         """Cancel polling before closing the shared HTTP session."""

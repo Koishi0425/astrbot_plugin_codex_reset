@@ -1,12 +1,18 @@
+import base64
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image as PillowImage
 
+from astrbot.api.event import AstrMessageEvent
+from astrbot.api.message_components import Image, Plain
+from astrbot.core.utils.t2i.local_strategy import FontManager
 from data.plugins.astrbot_plugin_codex_reset import forecast as forecast_module
-from data.plugins.astrbot_plugin_codex_reset.forecast import Forecast
+from data.plugins.astrbot_plugin_codex_reset.forecast import Forecast, ResetTime
 from data.plugins.astrbot_plugin_codex_reset.main import CodexResetPlugin
 
 NOW = datetime(2026, 9, 22, 7, tzinfo=timezone.utc)
@@ -65,6 +71,113 @@ def plugin():
     instance.delivery_cursors = {GROUP: "2026-09-12T08:09:17+00:00"}
     instance.put_kv_data = AsyncMock()
     return instance
+
+
+@pytest.fixture
+def event():
+    """Use AstrBot's real result factories without opening an adapter."""
+    instance = object.__new__(AstrMessageEvent)
+    instance.message_obj = SimpleNamespace(group_id="123")
+    return instance
+
+
+@pytest.mark.asyncio
+async def test_default_command_returns_one_card_with_external_link(
+    plugin, payload, event
+):
+    font = FontManager.get_font(32)
+    if bytes(font.getmask("重")) == bytes(font.getmask("置")):
+        pytest.skip("Rendering an actual Chinese card requires a CJK font")
+    plugin.fetch_forecast = AsyncMock(return_value=Forecast.from_payload(payload))
+    results = [reply async for reply in plugin.codex(event)]
+    assert len(results) == 1
+    image, link = results[0].chain
+    assert isinstance(image, Image)
+    assert isinstance(link, Plain)
+    assert link.text.strip() == "查看详情 https://codex-reset.com/"
+    assert results[0].use_t2i_ is False
+    with PillowImage.open(
+        BytesIO(base64.b64decode(await image.convert_to_base64()))
+    ) as card:
+        assert card.format == "PNG"
+        assert card.width > card.height
+        card.verify()
+
+
+def test_status_uses_history_only_when_no_active_watch(payload):
+    payload["cadence"] = {"recent_median_days": 1.1}
+    payload["last_reset_at"] = "2026-09-22T00:09:01Z"
+    tz = timezone(timedelta(hours=8))
+    snapshot = Forecast.from_payload(payload)
+    last, next_reset = snapshot.status_times(tz)
+    assert last == ResetTime("上次重置", "08:09", "9 月 22 日", "6 小时前")
+    assert next_reset == ResetTime(
+        "Tibo 预告", "15:00 前", "9 月 23 日", "待确认", is_watch=True
+    )
+    payload["latest_alert"]["window"] = None
+    undated = snapshot.status_times(tz)[1]
+    assert undated.is_watch and undated.time == "时间待定"
+    assert "Tibo 预告" in snapshot.render(tz)
+    assert "历史推算" not in snapshot.render(tz)
+    payload["latest_alert"] = None
+    assert snapshot.status_times(tz)[1] == ResetTime(
+        "历史推算", "10:33", "9 月 23 日", "仅供参考"
+    )
+    assert "仅供参考" in snapshot.render(tz)
+    assert "Tibo 预告" not in snapshot.render(tz)
+    payload["cadence"]["recent_median_days"] = 0.1
+    unknown = snapshot.status_times(tz)[1]
+    assert not unknown.is_watch and unknown.time == "时间待定"
+    payload["last_reset_at"] = None
+    last, next_reset = Forecast.from_payload(payload).status_times(tz)
+    assert last.time == "暂无记录"
+    assert next_reset.time == "时间待定"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["状态", "status"])
+async def test_missing_font_returns_short_text(
+    plugin, payload, event, monkeypatch, action
+):
+    plugin.fetch_forecast = AsyncMock(return_value=Forecast.from_payload(payload))
+    plugin.tz = timezone(timedelta(hours=-7))
+    monkeypatch.setattr(
+        FontManager, "get_font", lambda size: SimpleNamespace(getmask=lambda text: b"?")
+    )
+    result = await anext(plugin.codex(event, action))
+    assert len(result.chain) == 1
+    body = result.chain[0].text
+    assert len(body.splitlines()) == 4
+    assert "UTC-07:00" in body
+    assert "上次重置  9 月 12 日 01:09" in body
+    assert "Tibo 预告  9 月 23 日 00:00 前" in body
+    assert "https://codex-reset.com/" in body
+    assert result.use_t2i_ is False
+
+
+@pytest.mark.asyncio
+async def test_failed_fetch_does_not_show_stale_prediction(plugin, payload, event):
+    plugin.fetch_forecast = AsyncMock(side_effect=RuntimeError("连接失败"))
+    error = await anext(plugin.codex(event))
+    assert "连接失败" in error.chain[0].text
+    assert "https://codex-reset.com/" in error.chain[0].text
+    plugin.cached = Forecast.from_payload(payload)
+    result = await anext(plugin.codex(event))
+    body = result.chain[0].text
+    assert "缓存" in body
+    assert "2026-09-12 16:09" in body
+    assert "Tibo" not in body
+    assert "https://codex-reset.com/" in body
+
+
+@pytest.mark.asyncio
+async def test_detail_commands_still_return_text(plugin, payload, event):
+    plugin.fetch_forecast = AsyncMock(return_value=Forecast.from_payload(payload))
+    last = await anext(plugin.codex(event, "上次"))
+    assert "2026-09-12 16:09:17" in last.chain[0].text
+    prediction = await anext(plugin.codex(event, "预测"))
+    assert "24 小时内重置概率" in prediction.chain[0].text
+    assert payload["latest_alert"]["url"] in prediction.chain[0].text
 
 
 def test_forecast_shows_promise_score_window_and_source(payload):
