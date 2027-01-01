@@ -1,7 +1,7 @@
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 
 def parse_time(value: str) -> datetime:
@@ -22,6 +22,16 @@ def parse_time(value: str) -> datetime:
     if parsed.tzinfo is None:
         raise ValueError("Timestamp must include a timezone")
     return parsed.astimezone(timezone.utc)
+
+
+class ResetTime(NamedTuple):
+    """One time and its context, shared by the card and text fallback."""
+
+    label: str
+    time: str
+    date: str = ""
+    note: str = ""
+    is_watch: bool = False
 
 
 @dataclass
@@ -196,16 +206,96 @@ class Forecast:
         lines.append("🔗 数据来源 https://codex-reset.com/")
         return "\n".join(lines)
 
+    def historical_estimate(self) -> datetime | None:
+        """Apply the site's recent median interval to the last public reset.
+
+        Returns:
+            The historical estimate in UTC, or None without usable history.
+        """
+        median = (self.payload.get("cadence") or {}).get("recent_median_days")
+        if (
+            self.last_reset
+            and isinstance(median, (int, float))
+            and not isinstance(median, bool)
+            and 0 < median <= 365
+        ):
+            return self.last_reset + timedelta(days=median)
+        return None
+
+    def status_times(self, tz: timezone) -> tuple[ResetTime, ResetTime]:
+        """Select the confirmed time and the best available future indication.
+
+        Args:
+            tz: Display timezone configured for the plugin.
+
+        Returns:
+            Localized columns for the last reset and the next announcement or
+            estimate. An undated promise takes precedence over historical data.
+        """
+        now = datetime.now(tz)
+        last = ResetTime("上次重置", "暂无记录")
+        if self.last_reset:
+            local = self.last_reset.astimezone(tz)
+            minutes = int((now - local).total_seconds() // 60)
+            if minutes >= 1440:
+                elapsed = f"{minutes // 1440} 天前"
+            elif minutes >= 60:
+                elapsed = f"{minutes // 60} 小时前"
+            elif minutes >= 1:
+                elapsed = f"{minutes} 分钟前"
+            else:
+                elapsed = "刚刚"
+            date = (
+                f"{local.month} 月 {local.day} 日"
+                if local.year == now.year
+                else f"{local:%Y-%m-%d}"
+            )
+            last = ResetTime("上次重置", f"{local:%H:%M}", date, elapsed)
+
+        watch = self.active_watch()
+        if watch:
+            upcoming = self.watch_deadline(watch[1])
+            if not upcoming:
+                return last, ResetTime(
+                    "Tibo 预告", "时间待定", note="尚未确认重置", is_watch=True
+                )
+            if upcoming.second or upcoming.microsecond:
+                upcoming += timedelta(minutes=1)
+            label, note = "Tibo 预告", "待确认"
+        else:
+            upcoming = self.historical_estimate()
+            if not upcoming or upcoming <= now:
+                return last, ResetTime("下次重置", "时间待定", note="暂无有效预告")
+            label, note = "历史推算", "仅供参考"
+        local = upcoming.astimezone(tz)
+        date = (
+            f"{local.month} 月 {local.day} 日"
+            if local.year == now.year
+            else f"{local:%Y-%m-%d}"
+        )
+        time = f"{local:%H:%M} 前" if watch else f"{local:%H:%M}"
+        return last, ResetTime(label, time, date, note, is_watch=watch is not None)
+
     def render(self, tz: timezone, action: str = "status") -> str:
-        """Render source facts and explicitly labeled timing estimates.
+        """Render a compact text alternative or a detailed query.
 
         Args:
             tz: Display timezone selected in plugin configuration.
             action: One of status, last, or forecast.
 
         Returns:
-            A Chinese response including source and calculation time.
+            A Chinese response with a link to the source.
         """
+        if action == "status":
+            zone = "北京时间" if tz == timezone(timedelta(hours=8)) else tz.tzname(None)
+            lines = [f"Codex 额度重置（{zone}）"]
+            for item in self.status_times(tz):
+                value = f"{item.date} {item.time}".strip()
+                note = f" · {item.note}" if item.note else ""
+                lines.append(f"{item.label}  {value}{note}")
+            lines.append("查看详情 https://codex-reset.com/")
+            return "\n".join(lines)
+
         data = self.payload
         lines = ["Codex 公共重置信息"]
         if action != "forecast":
@@ -282,16 +372,9 @@ class Forecast:
                     lines.append("该窗口已经过去，尚不能据此认定已重置。")
             else:
                 lines.append("下次确切时间：暂无可用的公告时间窗口。")
-            cadence = data.get("cadence") or {}
-            median = cadence.get("recent_median_days")
-            if (
-                self.last_reset
-                and isinstance(median, (int, float))
-                and not isinstance(median, bool)
-                and math.isfinite(median)
-                and 0 < median <= 365
-            ):
-                estimate = self.last_reset + timedelta(days=median)
+            estimate = self.historical_estimate()
+            if estimate:
+                median = data["cadence"]["recent_median_days"]
                 lines.append(
                     f"按近期中位间隔 {median:g} 天推算：{estimate.astimezone(tz):%Y-%m-%d %H:%M %Z}"
                 )
