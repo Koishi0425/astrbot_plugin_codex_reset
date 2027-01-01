@@ -1,6 +1,6 @@
 name: astrbot_plugin_codex_reset
 display_name: Codex 重置通知
-desc: 追踪 codex-reset.com 公共额度重置，支持 Tibo 重置预告、WebUI 群黑白名单通知、上次重置查询及下次重置预测。
-version: v1.2.2
+desc: 追踪 Codex 公共额度重置，用时间卡片区分历史预测与 Tibo 预告，支持上次重置查询和 WebUI 群黑白名单通知。
+version: v1.3.0
 author: Glmg
 repo: https://github.com/Koishi0425/astrbot_plugin_codex_reset
